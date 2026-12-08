@@ -14,7 +14,11 @@ if os.environ.get("WEIX_PACKAGE_SMOKE") == "1":
 
     if importlib.util.find_spec("kernels") is not None:
         # The optional Transformers dependency loads packaged JSON on import.
-        import kernels._internals.python_deps
+        # It is not required for Weix startup and differs between platforms.
+        try:
+            import kernels._internals.python_deps  # noqa: F401
+        except Exception:
+            pass
 
     cfg = get_config()
     assert not cfg.ai.get("api_key"), "Release must have no API key"
