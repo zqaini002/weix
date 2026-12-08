@@ -706,11 +706,10 @@ class MacOSDBReader(BaseDBReader):
 
     @classmethod
     def _get_temp_dir(cls) -> str:
-        """项目本地临时目录路径。"""
-        return os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
-            "data", "tmp",
-        )
+        """可写临时目录；打包后必须落在 Application Support 内。"""
+        from app.utils.paths import get_data_dir
+
+        return str(get_data_dir() / "tmp")
 
     @classmethod
     def _get_temp_path(cls) -> str:

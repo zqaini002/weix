@@ -51,3 +51,10 @@ def test_frozen_windows_keeps_portable_executable_directory(tmp_path, monkeypatc
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(sys, "executable", str(tmp_path / "Weix.exe"))
     assert paths.get_base_dir() == tmp_path
+
+
+def test_frozen_mac_decrypted_databases_stay_in_writable_data_dir(tmp_path, monkeypatch):
+    _bundle, writable = frozen_mac(tmp_path, monkeypatch)
+    from app.core.db_reader_macos import MacOSDBReader
+
+    assert MacOSDBReader._get_temp_dir() == str(writable / "data" / "tmp")
