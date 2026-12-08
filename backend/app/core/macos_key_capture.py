@@ -527,7 +527,6 @@ def capture_keys(
 
         deadline = time.monotonic() + max(timeout, 30.0)
         last_count = 0
-        last_change = time.monotonic()
         matched: dict[str, str] = {}
         matched_message = False
         matched_contact = False
@@ -540,7 +539,6 @@ def capture_keys(
             lines = _read_capture_lines()
             if len(lines) != last_count:
                 last_count = len(lines)
-                last_change = time.monotonic()
                 matched = match_captured_keys(lines, storage)
                 matched_message = any(
                     Path(name).name.startswith("message_") or Path(name).name == "MSG.db"
@@ -554,9 +552,6 @@ def capture_keys(
                 if matched_message and matched_contact:
                     _emit(log, "消息库和联系人库密钥均已捕获")
                     break
-            elif matched and time.monotonic() - last_change > 15.0:
-                # The user finished logging in; stop after a quiet period.
-                break
             time.sleep(1.0)
 
         try:

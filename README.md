@@ -35,6 +35,8 @@
 
 此版本起，Mac 配置和数据库保存在 `~/Library/Application Support/Weix/`，应用升级和移动后继续使用该目录。DMG 内附有“首次使用.txt”。后台窗口可以查看启动日志。
 
+仓库默认使用本地临时签名，所以首次打开需要“仍要打开”。如果希望下载后双击即开，请在 GitHub 仓库 Secrets 中配置 `WEIX_MACOS_SIGNING_IDENTITY`、`WEIX_APPLE_ID`、`WEIX_APPLE_APP_PASSWORD`、`WEIX_APPLE_TEAM_ID`，构建脚本会自动用 Developer ID 签名并提交 Apple 公证。
+
 ### macOS 数据库密钥（微信 4.1.10+）
 
 微信 4.1.10 起不再在进程内存中保留 `x'<64hex key><32hex salt>'`，因此旧的内存扫描在 `task_for_pid: kr=5` 后只会得到 0 个候选密钥。这是微信进程保护的结果，不是 Weix 配置错误。
