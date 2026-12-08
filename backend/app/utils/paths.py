@@ -7,10 +7,13 @@ from pathlib import Path
 def get_base_dir() -> Path:
     """获取应用基础目录
 
-    - PyInstaller 打包后：返回 exe 所在目录（可写数据目录的根）
+    - macOS 打包后：返回当前用户的 Application Support/Weix
+    - Windows 打包后：返回 exe 所在目录
     - 开发环境：返回项目根目录 (backend 的父目录)
     """
     if getattr(sys, 'frozen', False):
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "Weix"
         return Path(sys.executable).parent
     return Path(__file__).resolve().parent.parent.parent.parent
 
@@ -83,7 +86,18 @@ def get_data_dir() -> Path:
 
 def get_config_dir() -> Path:
     """获取配置目录"""
-    return _get_writable_dir("config")
+    directory = _get_writable_dir("config")
+    if getattr(sys, "frozen", False):
+        config = directory / "config.yaml"
+        template = directory / "config.example.yaml"
+        if not config.exists() and template.is_file():
+            # Exclusive creation also handles two first-launch processes.
+            try:
+                with config.open("x", encoding="utf-8") as destination:
+                    destination.write(template.read_text(encoding="utf-8"))
+            except FileExistsError:
+                pass
+    return directory
 
 
 def get_frontend_dir() -> Path:

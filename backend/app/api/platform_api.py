@@ -1,8 +1,12 @@
-"""平台相关 API：联系人列表、群聊列表、数据库状态。"""
+"""平台相关 API：联系人列表、群聊列表、数据库状态、macOS 密钥捕获。"""
 
+import asyncio
+import json
 import os
+import threading
+import time
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.auth import verify_token
 from app.config import get_config
@@ -14,6 +18,50 @@ router = APIRouter(
     tags=["platform"],
     dependencies=[Depends(verify_token)],
 )
+
+# --- macOS key capture (WeChat 4.1.10+) ---
+_capture_lock = threading.RLock()
+_capture_state: dict = {
+    "running": False,
+    "started_at": 0.0,
+    "finished_at": 0.0,
+    "log": [],
+    "keys": 0,
+    "error": "",
+    "db_storage": "",
+    "debug_app": "",
+    "stop": None,
+}
+
+
+def _append_capture_log(message: str) -> None:
+    with _capture_lock:
+        lines = _capture_state["log"]
+        lines.append(message)
+        if len(lines) > 200:
+            del lines[:-200]
+
+
+def _capture_snapshot() -> dict:
+    with _capture_lock:
+        saved_keys = 0
+        cache = get_data_dir() / "all_keys.json"
+        if cache.exists():
+            try:
+                saved_keys = len(json.loads(cache.read_text()))
+            except (OSError, ValueError):
+                saved_keys = 0
+        return {
+            "running": _capture_state["running"],
+            "started_at": _capture_state["started_at"],
+            "finished_at": _capture_state["finished_at"],
+            "log": list(_capture_state["log"])[-80:],
+            "keys": _capture_state["keys"],
+            "saved_keys": saved_keys,
+            "error": _capture_state["error"],
+            "db_storage": _capture_state["db_storage"],
+            "debug_app": _capture_state["debug_app"],
+        }
 
 
 def _normalize_db_key_path(path: str) -> str:
@@ -170,6 +218,98 @@ async def list_contacts(
     }
 
 
+@router.get("/keys/capture")
+async def key_capture_status():
+    """Return the macOS LLDB key-capture progress."""
+    return _capture_snapshot()
+
+
+@router.post("/keys/capture")
+async def start_key_capture():
+    """Start the macOS LLDB key capture in the background."""
+    platform = Platform.get()
+    if not platform.is_macos:
+        raise HTTPException(400, "仅 macOS 支持该密钥捕获流程")
+    from app.core.macos_key_capture import find_db_storage
+
+    if find_db_storage() is None:
+        raise HTTPException(400, "未找到微信数据库目录，请先登录微信")
+
+    with _capture_lock:
+        if _capture_state["running"]:
+            return _capture_snapshot()
+        stop_event = threading.Event()
+        _capture_state.update({
+            "running": True,
+            "started_at": time.time(),
+            "finished_at": 0.0,
+            "log": [],
+            "keys": 0,
+            "error": "",
+            "db_storage": "",
+            "debug_app": "",
+            "stop": stop_event,
+        })
+
+    loop = asyncio.get_running_loop()
+
+    def worker() -> None:
+        try:
+            from app.core.macos_key_capture import capture_keys
+            from app.utils.paths import get_data_dir
+
+            result = capture_keys(
+                stop_event=stop_event,
+                log=_append_capture_log,
+                destination=get_data_dir() / "all_keys.json",
+            )
+            with _capture_lock:
+                _capture_state["keys"] = len(result.keys)
+                _capture_state["error"] = result.error
+                _capture_state["db_storage"] = result.db_storage
+                _capture_state["debug_app"] = result.debug_app
+            if result.keys:
+                _append_capture_log("正在用新密钥重新启动自动回复流水线...")
+                try:
+                    from app.main import reconfigure_auto_reply_pipeline
+
+                    future = asyncio.run_coroutine_threadsafe(
+                        reconfigure_auto_reply_pipeline(), loop
+                    )
+                    state = future.result(timeout=60)
+                    _append_capture_log(
+                        "自动回复流水线已启动" if state.get("running")
+                        else f"自动回复未启动: {state.get('reason', '')}"
+                    )
+                except Exception as exc:
+                    _append_capture_log(f"重启自动回复流水线失败: {exc}")
+        except Exception as exc:
+            with _capture_lock:
+                _capture_state["error"] = str(exc)
+            _append_capture_log(f"密钥捕获异常: {exc}")
+        finally:
+            with _capture_lock:
+                _capture_state["running"] = False
+                _capture_state["finished_at"] = time.time()
+                _capture_state["stop"] = None
+
+    threading.Thread(
+        target=worker, daemon=True, name="wechat-key-capture"
+    ).start()
+    return _capture_snapshot()
+
+
+@router.post("/keys/capture/stop")
+async def stop_key_capture():
+    """Ask a running key capture to stop and save what was captured."""
+    with _capture_lock:
+        stop_event = _capture_state.get("stop")
+        running = _capture_state["running"]
+    if stop_event is not None:
+        stop_event.set()
+    return {"running": running, "stopping": stop_event is not None}
+
+
 @router.get("/status")
 async def platform_status():
     """获取平台状态：微信进程、数据库、密钥提取。"""
@@ -178,10 +318,27 @@ async def platform_status():
 
     wechat_running = await platform.sender.is_wechat_running()
     key_ready = (get_data_dir() / "all_keys.json").exists()
+    from pathlib import Path
+
+    capture_available = (
+        platform.is_macos
+        and Path("/Applications/WeChat.app").is_dir()
+        and Path("/usr/bin/lldb").exists()
+    )
+    wechat_version = ""
+    if platform.is_macos:
+        extractor = platform.key_extractor
+        if hasattr(extractor, "_wechat_version"):
+            wechat_version = extractor._wechat_version()
+    with _capture_lock:
+        capture_running = _capture_state["running"]
 
     return {
         "platform": platform.name,
         "wechat_running": wechat_running,
         "key_ready": key_ready,
         "db_ready": False,  # 需要实际尝试打开才能确认
+        "wechat_version": wechat_version,
+        "key_capture_available": capture_available,
+        "key_capture_running": capture_running,
     }

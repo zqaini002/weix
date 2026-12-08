@@ -95,6 +95,11 @@ export const searchChatrooms = (keyword: string) => api.get('/platform/contacts'
 export const searchContactsApi = (keyword: string) => api.get('/platform/contacts', { params: { type: 'contacts', search: keyword } })
 export const getPlatformStatus = () => api.get('/platform/status')
 
+// macOS database key capture (WeChat 4.1.10+)
+export const startKeyCapture = () => api.post('/platform/keys/capture')
+export const getKeyCaptureStatus = () => api.get('/platform/keys/capture')
+export const stopKeyCapture = () => api.post('/platform/keys/capture/stop')
+
 // Health
 export const getHealth = () => api.get('/health')
 

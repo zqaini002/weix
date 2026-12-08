@@ -168,7 +168,7 @@ class _BaseMacOSSender(BaseMessageSender):
 
         if skip_search:
             head_lines = [
-                'tell application "WeChat" to activate',
+                'tell application "System Events" to tell process "WeChat" to set frontmost to true',
                 f"delay {self._window_activate_delay}",
                 "my raiseMainWindow()",
                 "delay 0.1",
@@ -176,7 +176,7 @@ class _BaseMacOSSender(BaseMessageSender):
             return "\n".join(self._build_preamble_lines(receiver) + head_lines + tail_lines)
 
         head_lines = [
-            'tell application "WeChat" to activate',
+            'tell application "System Events" to tell process "WeChat" to set frontmost to true',
             "delay 0.8",
             "my raiseMainWindow()",
             "delay 0.1",
@@ -211,7 +211,7 @@ class _BaseMacOSSender(BaseMessageSender):
     def _build_open_chat_script(self, receiver: str) -> str:
         """构建只搜索并进入聊天的 AppleScript。"""
         head_lines = [
-            'tell application "WeChat" to activate',
+            'tell application "System Events" to tell process "WeChat" to set frontmost to true',
             "delay 0.8",
             "my raiseMainWindow()",
             "delay 0.1",
@@ -266,7 +266,7 @@ class _BaseMacOSSender(BaseMessageSender):
             "end raiseMainWindow",
             "",
             "on focusMessageInput()",
-            '    tell application "WeChat" to activate',
+            '    tell application "System Events" to tell process "WeChat" to set frontmost to true',
             "    delay 0.2",
             '    tell application "System Events"',
             '        tell process "WeChat"',
@@ -489,7 +489,7 @@ class MacOSSender(BaseMessageSender):
     def _build_visual_search_script(self, receiver: str) -> str:
         safe = self._escape(receiver)
         lines = self._private_sender._build_focus_preamble_lines() + [
-            'tell application "WeChat" to activate',
+            'tell application "System Events" to tell process "WeChat" to set frontmost to true',
             'my raiseMainWindow()',
             f'do shell script "printf %s " & quoted form of "{safe}" & " | pbcopy"',
             'tell application "System Events"',

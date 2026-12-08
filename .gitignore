@@ -8,6 +8,7 @@ build/
 .eggs/
 *.manifest
 *.spec
+!scripts/Weix-macOS.spec
 
 # Virtual environment
 venv/
@@ -44,6 +45,7 @@ CLAUDE.md
 AGENTS.md
 /docs/
 .superpowers/
+.serena/
 
 # Third-party reference packages
 tmp_pkg/

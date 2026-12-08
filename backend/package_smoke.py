@@ -10,6 +10,11 @@ if os.environ.get("WEIX_PACKAGE_SMOKE") == "1":
     from passlib.context import CryptContext
     from app.core.message_content import decode_message_content
     import zstandard
+    import importlib.util
+
+    if importlib.util.find_spec("kernels") is not None:
+        # The optional Transformers dependency loads packaged JSON on import.
+        import kernels._internals.python_deps
 
     cfg = get_config()
     assert not cfg.ai.get("api_key"), "Release must have no API key"
@@ -19,7 +24,7 @@ if os.environ.get("WEIX_PACKAGE_SMOKE") == "1":
     passwords = CryptContext(schemes=["bcrypt"])
     assert passwords.verify("package-smoke", passwords.hash("package-smoke"))
     assert decode_message_content(zstandard.ZstdCompressor().compress(b"smoke")) == "smoke"
-    if sys.platform == "win32":
+    if sys.platform in {"win32", "darwin"}:
         from PyQt6.QtWidgets import QApplication, QWidget
         qt = QApplication([])
         widget = QWidget()

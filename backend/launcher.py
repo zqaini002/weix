@@ -482,9 +482,12 @@ def _request_admin():
 # 入口
 # ============================================================
 def main():
-    # PyInstaller 打包后, 切换工作目录到 exe 所在目录
+    # 打包后切换到当前用户的可写运行目录
     if getattr(sys, 'frozen', False):
-        os.chdir(Path(sys.executable).parent)
+        from app.utils.paths import get_base_dir
+        base_dir = get_base_dir()
+        base_dir.mkdir(parents=True, exist_ok=True)
+        os.chdir(base_dir)
 
     app = QApplication(sys.argv)
     app.setApplicationName("Weix")
@@ -507,7 +510,7 @@ def main():
 
     window = MainWindow()
     window.show()
-    if "--start" in sys.argv:
+    if sys.platform == "darwin" or "--start" in sys.argv:
         QTimer.singleShot(0, window._on_start)
     sys.exit(app.exec())
 

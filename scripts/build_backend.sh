@@ -1,173 +1,71 @@
 #!/usr/bin/env bash
-# ============================================================
-# Weix - macOS 构建脚本
-# 构建前端 + 打包后端为独立应用
-# 产物: dist/Weix.app (macOS 应用)
-# ============================================================
+# Build the same native macOS application locally and in GitHub Actions.
 set -euo pipefail
-
-BOLD="\033[1m"; GREEN="\033[32m"; YELLOW="\033[33m"; RED="\033[31m"; NC="\033[0m"
-info()  { printf "${GREEN}[INFO]${NC}    %s\n" "$*"; }
-warn()  { printf "${YELLOW}[WARN]${NC}    %s\n" "$*"; }
-error() { printf "${RED}[ERROR]${NC}   %s\n" "$*"; }
-
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$PROJECT_DIR"
-
-DIST_DIR="$PROJECT_DIR/dist"
-BUILD_DIR="$PROJECT_DIR/build"
-FRONTEND_DIST="$PROJECT_DIR/frontend/dist"
-BACKEND_DIR="$PROJECT_DIR/backend"
-
-info "=========================================="
-info " Weix macOS 构建"
-info "=========================================="
-
-# 0. 检查并创建 .env 文件
-if [[ ! -f "$PROJECT_DIR/.env" ]]; then
-    info "创建默认 .env 文件..."
-    cp "$PROJECT_DIR/.env.example" "$PROJECT_DIR/.env"
-    echo "已创建 .env 文件，请根据需要修改配置"
-fi
-
-# 1. 构建前端
-info "[1/4] 构建前端..."
-cd "$PROJECT_DIR/frontend"
-npm ci --silent
-npm run build
-cd "$PROJECT_DIR"
-info "前端构建完成: $FRONTEND_DIST"
-
-# 2. 安装后端依赖
-info "[2/4] 安装后端依赖..."
-if [[ -d "venv" ]]; then
-    source venv/bin/activate
-else
-    python3 -m venv venv
-    source venv/bin/activate
-fi
-pip install -q -r "$BACKEND_DIR/requirements.txt"
-pip install -q pyinstaller
-
-# 3. PyInstaller 打包 (以 launcher.py 作为 GUI 入口)
-info "[3/4] 打包中 (这可能需要几分钟)..."
-
-# 收集数据文件
-DATA_FLAGS=(
-    --add-data "config:config"
-    --add-data "$FRONTEND_DIST:frontend_dist"
-    --add-data "third_party:third_party"
-    --add-data "$BACKEND_DIR/app/core/mach_helper:app/core"
-)
-
-# 隐藏导入
-HIDDEN_IMPORTS=(
-    --hidden-import=PyQt6
-    --hidden-import=PyQt6.QtWidgets
-    --hidden-import=PyQt6.QtCore
-    --hidden-import=PyQt6.QtGui
-    --hidden-import=uvicorn
-    --hidden-import=uvicorn.logging
-    --hidden-import=uvicorn.loops
-    --hidden-import=uvicorn.loops.auto
-    --hidden-import=uvicorn.protocols
-    --hidden-import=uvicorn.protocols.http
-    --hidden-import=uvicorn.protocols.http.auto
-    --hidden-import=uvicorn.protocols.websockets
-    --hidden-import=uvicorn.protocols.websockets.auto
-    --hidden-import=uvicorn.lifespan
-    --hidden-import=uvicorn.lifespan.on
-    --hidden-import=fastapi
-    --hidden-import=fastapi.staticfiles
-    --hidden-import=sqlalchemy.ext.asyncio
-    --hidden-import=aiosqlite
-    --hidden-import=chromadb
-    --hidden-import=sentence_transformers
-    --hidden-import=tiktoken
-    --hidden-import=langchain
-    --hidden-import=langchain_community
-    --hidden-import=langchain_core
-    --hidden-import=langgraph
-    --hidden-import=jieba
-    --hidden-import=passlib.handlers.bcrypt
-    --hidden-import=pycryptodome
-    --hidden-import=yaml
-    --hidden-import=pydantic
-    --hidden-import=pydantic_settings
-    --hidden-import=httpx
-    --hidden-import=apscheduler
-)
-
-pyinstaller \
-    --name=Weix \
-    --onedir \
-    --windowed \
-    --clean \
-    --noconfirm \
-    --paths="$BACKEND_DIR" \
-    "${DATA_FLAGS[@]}" \
-    "${HIDDEN_IMPORTS[@]}" \
-    --collect-all chromadb \
-    --collect-all sentence_transformers \
-    "$BACKEND_DIR/launcher.py"
-
-if [[ $? -ne 0 ]]; then
-    error "打包失败！请检查错误信息。"
+if [[ "$(uname -s)" != Darwin ]]; then
+    echo "macOS is required." >&2
     exit 1
 fi
+PYTHON="${WEIX_BUILD_PYTHON:-$PROJECT_DIR/venv/bin/python}"
+if [[ ! -x "$PYTHON" ]]; then
+    python3.12 -m venv "$PROJECT_DIR/venv"
+fi
+"$PYTHON" -m pip install -r backend/requirements.txt pyinstaller
+(cd frontend && npm ci --no-audit --no-fund && npm run build)
+mkdir -p build/macos-helper
+cc -O2 -o build/macos-helper/mach_helper backend/app/core/mach_helper.c
+"$PYTHON" -m PyInstaller --clean --noconfirm scripts/Weix-macOS.spec
+codesign --verify --deep --strict --verbose=2 dist/Weix.app
 
-info "后端打包完成: $DIST_DIR/Weix"
+# Check first launch with a new user's home directory.
+SMOKE_HOME="$(mktemp -d)"
+trap 'rm -rf "$SMOKE_HOME"' EXIT
+env -u WEIX_CONFIG HOME="$SMOKE_HOME" DEEPSEEK_API_KEY='' WEIX_PACKAGE_SMOKE=1 \
+    WEIX_SMOKE_RESULT="$SMOKE_HOME/smoke.txt" dist/Weix.app/Contents/MacOS/Weix
+test "$(cat "$SMOKE_HOME/smoke.txt")" = ok
 
-# 4. 清理构建临时文件
-info "[4/4] 清理临时文件..."
-rm -rf "$BUILD_DIR"
-rm -f "$PROJECT_DIR/Weix.spec"
+DMG_STAGE="$PROJECT_DIR/build/dmg-stage"
+rm -rf "$DMG_STAGE"
+mkdir -p "$DMG_STAGE"
+ditto dist/Weix.app "$DMG_STAGE/Weix.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+cp scripts/macos-first-launch.txt "$DMG_STAGE/首次使用.txt"
+DMG_PATH="$PROJECT_DIR/dist/${WEIX_DMG_NAME:-Weix-macOS.dmg}"
+hdiutil create -volname Weix -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+hdiutil verify "$DMG_PATH"
 
-# 5. 组装 macOS .app 应用包
-info "组装 macOS .app 应用包..."
-APP_BUNDLE="$DIST_DIR/Weix.app"
-rm -rf "$APP_BUNDLE"
-mkdir -p "$APP_BUNDLE/Contents/MacOS"
-mkdir -p "$APP_BUNDLE/Contents/Resources"
+# The DMG must contain a complete .app and the Applications shortcut.  This
+# catches a partially copied bundle before the artifact is published.
+MOUNT_POINT="$(mktemp -d)"
+cleanup_mount() { hdiutil detach "$MOUNT_POINT" >/dev/null 2>&1 || true; rmdir "$MOUNT_POINT" 2>/dev/null || true; }
+trap 'cleanup_mount; rm -rf "$SMOKE_HOME"' EXIT
+hdiutil attach -readonly -nobrowse -mountpoint "$MOUNT_POINT" "$DMG_PATH" >/dev/null
+test -d "$MOUNT_POINT/Weix.app/Contents/MacOS"
+test -x "$MOUNT_POINT/Weix.app/Contents/MacOS/Weix"
+test -L "$MOUNT_POINT/Applications"
+test -f "$MOUNT_POINT/首次使用.txt"
+cleanup_mount
 
-mv "$DIST_DIR/Weix" "$APP_BUNDLE/Contents/Resources/"
+SIGNING_IDENTITY="${WEIX_MACOS_SIGNING_IDENTITY:-}"
+if [[ -n "$SIGNING_IDENTITY" ]]; then
+    codesign --force --sign "$SIGNING_IDENTITY" --timestamp "$DMG_PATH"
+    codesign --verify --verbose=2 "$DMG_PATH"
+fi
 
-cat > "$APP_BUNDLE/Contents/Info.plist" << 'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>CFBundleExecutable</key>
-    <string>Weix</string>
-    <key>CFBundleIdentifier</key>
-    <string>com.weix.app</string>
-    <key>CFBundleName</key>
-    <string>Weix</string>
-    <key>CFBundlePackageType</key>
-    <string>APPL</string>
-    <key>CFBundleShortVersionString</key>
-    <string>1.0</string>
-    <key>CFBundleIconFile</key>
-    <string>Weix.icns</string>
-    <key>LSMinimumSystemVersion</key>
-    <string>10.13</string>
-    <key>NSHighResolutionCapable</key>
-    <true/>
-</dict>
-</plist>
-PLIST
-
-# 创建启动脚本 -> 直接调用 Weix (PyQt6 GUI 入口)
-cat > "$APP_BUNDLE/Contents/MacOS/Weix" << 'LAUNCHER'
-#!/bin/bash
-DIR="$(cd "$(dirname "$0")/../Resources/Weix" && pwd)"
-cd "$DIR"
-exec "$DIR/Weix" "$@"
-LAUNCHER
-chmod +x "$APP_BUNDLE/Contents/MacOS/Weix"
-
-info "=========================================="
-info " 构建完成!"
-info " 应用目录: $APP_BUNDLE"
-info " 启动方式: 双击打开 Weix.app"
-info "=========================================="
+if [[ -n "$SIGNING_IDENTITY" && -n "${WEIX_APPLE_ID:-}" \
+      && -n "${WEIX_APPLE_APP_PASSWORD:-}" && -n "${WEIX_APPLE_TEAM_ID:-}" ]]; then
+    xcrun notarytool submit "$DMG_PATH" \
+        --apple-id "$WEIX_APPLE_ID" --password "$WEIX_APPLE_APP_PASSWORD" \
+        --team-id "$WEIX_APPLE_TEAM_ID" --wait
+    xcrun stapler staple "$DMG_PATH"
+    xcrun stapler validate "$DMG_PATH"
+    spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
+    echo "DMG is signed and notarized."
+elif [[ -n "$SIGNING_IDENTITY" ]]; then
+    echo "WARNING: Developer ID signing is configured but notarization credentials are incomplete." >&2
+    echo "         The DMG is signed but first launch still requires manual approval." >&2
+else
+    echo "NOTE: ad-hoc signed build; first launch requires System Settings -> Privacy & Security -> Open Anyway."
+fi
+echo "Built $DMG_PATH"

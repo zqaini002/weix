@@ -13,7 +13,7 @@ on:
 
 jobs:
   build-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
@@ -27,79 +27,26 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Build Frontend
-        run: |
-          cd frontend
-          npm ci
-          npm run build
+      - name: Build native app and DMG
+        env:
+          WEIX_MACOS_SIGNING_IDENTITY: ${{ secrets.WEIX_MACOS_SIGNING_IDENTITY }}
+          WEIX_APPLE_ID: ${{ secrets.WEIX_APPLE_ID }}
+          WEIX_APPLE_APP_PASSWORD: ${{ secrets.WEIX_APPLE_APP_PASSWORD }}
+          WEIX_APPLE_TEAM_ID: ${{ secrets.WEIX_APPLE_TEAM_ID }}
+        run: bash scripts/build_backend.sh
 
-      - name: Build Backend (PyInstaller)
+      - name: Check first-run regressions
+        env:
+          PYTHONPATH: backend
         run: |
-          python -m venv venv
-          source venv/bin/activate
-          pip install -r backend/requirements.txt
-          pip install pyinstaller
-          cp config/config.example.yaml config/config.yaml
-          mkdir -p data
-          touch data/.gitkeep
-          pyinstaller \
-            --name=Weix \
-            --onedir \
-            --console \
-            --clean \
-            --noconfirm \
-            --paths=backend \
-            --runtime-hook backend/package_smoke.py \
-            --add-data "config:config" \
-            --add-data "data:data" \
-            --add-data "frontend/dist:frontend_dist" \
-            --add-data "backend/app/core/mach_helper:app/core" \
-            --hidden-import=uvicorn.logging \
-            --hidden-import=uvicorn.loops.auto \
-            --hidden-import=uvicorn.protocols.http.auto \
-            --hidden-import=sqlalchemy.ext.asyncio \
-            --hidden-import=aiosqlite \
-            --hidden-import=chromadb \
-            --hidden-import=sentence_transformers \
-            --hidden-import=tiktoken \
-            --hidden-import=langchain \
-            --hidden-import=jieba \
-            --hidden-import=passlib.handlers.bcrypt \
-            --hidden-import=Crypto.Cipher.AES \
-            --collect-all chromadb \
-            --collect-all sentence_transformers \
-            backend/app/main.py
+          venv/bin/python -m pip install pytest pytest-asyncio
+          venv/bin/python -m pytest -q backend/tests/test_macos_package_paths.py backend/tests/test_key_extractor_macos_cancel.py
 
-      - name: Smoke test clean macOS package
+      - name: Check packaged application
         run: |
-          cd "$RUNNER_TEMP"
-          WEIX_PACKAGE_SMOKE=1 WEIX_SMOKE_RESULT="$RUNNER_TEMP/weix-smoke.txt" DEEPSEEK_API_KEY='' "$GITHUB_WORKSPACE/dist/Weix/Weix"
-          test "$(cat "$RUNNER_TEMP/weix-smoke.txt")" = ok
-
-      - name: Package (DMG)
-        run: |
-          mkdir -p dist/Weix.app/Contents/MacOS
-          cp -r dist/Weix/* dist/Weix.app/Contents/MacOS/
-          cat > dist/Weix.app/Contents/MacOS/start_weix.sh << 'EOF'
-          #!/bin/bash
-          DIR="$(cd "$(dirname "$0")" && pwd)"
-          cd "$DIR"
-          "$DIR/Weix" &
-          echo "Weix: http://localhost:8000"
-          wait
-          EOF
-          chmod +x dist/Weix.app/Contents/MacOS/start_weix.sh
-          cat > dist/Weix.app/Contents/Info.plist << 'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0"><dict>
-          <key>CFBundleExecutable</key><string>start_weix.sh</string>
-          <key>CFBundleIdentifier</key><string>io.github.zqaini002.weix</string>
-          <key>CFBundleName</key><string>Weix</string>
-          <key>CFBundlePackageType</key><string>APPL</string>
-          </dict></plist>
-          EOF
-          hdiutil create -volname Weix -srcfolder dist/Weix.app -ov -format UDZO dist/Weix-macOS.dmg
+          file dist/Weix.app/Contents/MacOS/Weix
+          codesign --verify --deep --strict --verbose=2 dist/Weix.app
+          hdiutil verify "dist/Weix-macOS.dmg"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
@@ -203,7 +150,7 @@ jobs:
           [构建日志](https://github.com/$GH_REPO/actions/runs/$GITHUB_RUN_ID)
 
           - Windows：下载 Weix-Windows.zip，解压完整目录后运行 Weix.exe。
-          - macOS：下载 Weix-macOS.dmg。Mac 界面自动回复仍待实机验证。
+          - macOS：Apple Silicon 下载 Weix-macOS.dmg。若首次打开提示无法验证开发者，请到“系统设置 → 隐私与安全性”点击“仍要打开”；详见镜像内“首次使用.txt”。微信 4.1.10+ 请在管理页“聊天配置 → macOS 数据库密钥”获取本机密钥。
           - Web 管理地址：http://127.0.0.1:8000
           - 首次使用需填写自己的 API key、配置白名单，并授予本机所需权限。
           - 包内仅使用配置模板；不包含开发者密钥、聊天记录或本机数据库。

@@ -16,6 +16,7 @@ import struct
 import threading
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from Crypto.Cipher import AES
@@ -66,9 +67,11 @@ class MacOSDBReader(BaseDBReader):
         self._lock = threading.Lock()
         # 缓存: 避免每次 poll 都重新扫描 600+ 表
         self._msg_table_cache: list[tuple[str, str]] | None = None  # [(table_name, username), ...]
-        # 增量刷新：跟踪源文件变化
+        # 增量刷新：跟踪源文件和 WAL 变化（微信新消息先写入 WAL）
         self._source_mtime: float = 0.0
         self._source_size: int = 0
+        self._wal_mtime: float = 0.0
+        self._wal_size: int = 0
         self._last_refresh: float = 0.0
 
     # --- 公共接口 ---
@@ -110,6 +113,7 @@ class MacOSDBReader(BaseDBReader):
             self._sqlite_conn.row_factory = sqlite3.Row
             self._source_mtime = os.path.getmtime(db_path)
             self._source_size = os.path.getsize(db_path)
+            self._wal_mtime, self._wal_size = self._wal_state()
             self._last_refresh = 0.0
             logger.info("数据库打开成功 (macOS)")
             return True
@@ -161,9 +165,21 @@ class MacOSDBReader(BaseDBReader):
             cur_size = os.path.getsize(self._db_path)
         except OSError:
             return False
-        if cur_mtime == self._source_mtime and cur_size == self._source_size:
+        cur_wal_mtime, cur_wal_size = self._wal_state()
+        if (cur_mtime == self._source_mtime
+                and cur_size == self._source_size
+                and cur_wal_mtime == self._wal_mtime
+                and cur_wal_size == self._wal_size):
             return False
         return True
+
+    def _wal_state(self) -> tuple[float, int]:
+        """Return ``(mtime, size)`` for the source WAL file, if present."""
+        try:
+            wal = self._db_path + "-wal"
+            return os.path.getmtime(wal), os.path.getsize(wal)
+        except OSError:
+            return 0.0, 0
 
     def _do_refresh(self) -> None:
         """执行原子刷新（调用方必须持有 _lock）。
@@ -202,6 +218,7 @@ class MacOSDBReader(BaseDBReader):
         self._decrypted_path = new_path
         self._source_mtime = cur_mtime
         self._source_size = cur_size
+        self._wal_mtime, self._wal_size = self._wal_state()
         self._last_refresh = time.monotonic()
         self._msg_table_cache = None
         logger.debug("解密副本刷新成功")
@@ -748,62 +765,177 @@ class MacOSDBReader(BaseDBReader):
         cls.cleanup_temp_files(stale_seconds=600)
 
     def _decrypt_to_temp(self) -> str:
-        """将加密数据库解密到项目本地临时文件。
-
-        页面布局 (SQLCipher 4, cipher_compatibility=4):
-        - Page 1: [salt:16][encrypted:4016-16][IV:16][HMAC:64]
-        - Other:  [encrypted:4016][IV:16][HMAC:64]
-        - 解密后: [SQLite header + data][zero padding 80]
-        """
+        """将加密数据库（含已提交 WAL）解密到项目本地临时文件。"""
         if not self._enc_key:
             raise RuntimeError("AES 密钥未设置")
 
-        file_size = os.path.getsize(self._db_path)
-        total_pages = (file_size + PAGE_SIZE - 1) // PAGE_SIZE
-
         tmp_path = self._get_temp_path()
-
         try:
-            with open(self._db_path, "rb") as src, open(tmp_path, "wb") as dst:
-                for page_num in range(total_pages):
-                    page_data = src.read(PAGE_SIZE)
-                    if len(page_data) < PAGE_SIZE:
-                        dst.write(page_data)
-                        continue
-
-                    iv = page_data[
-                        PAGE_SIZE - RESERVED_SIZE:PAGE_SIZE - RESERVED_SIZE + IV_SIZE
-                    ]
-
-                    if page_num == 0:
-                        encrypted = page_data[SALT_SIZE:PAGE_SIZE - RESERVED_SIZE]
-                        cipher = AES.new(self._enc_key, AES.MODE_CBC, iv=iv)
-                        decrypted = cipher.decrypt(encrypted)
-                        page = (
-                            b"SQLite format 3\x00"
-                            + decrypted
-                            + b"\x00" * RESERVED_SIZE
-                        )
-                    else:
-                        encrypted = page_data[:PAGE_SIZE - RESERVED_SIZE]
-                        cipher = AES.new(self._enc_key, AES.MODE_CBC, iv=iv)
-                        decrypted = cipher.decrypt(encrypted)
-                        page = decrypted + b"\x00" * RESERVED_SIZE
-
-                    dst.write(page)
-
-                    if page_num % 1000 == 0 and page_num > 0:
-                        logger.debug(f"解密进度: {page_num}/{total_pages} 页")
-
-            logger.info(f"数据库解密完成 ({total_pages} 页) -> {tmp_path}")
+            self._decrypt_main(tmp_path)
+            if self._apply_wal(tmp_path):
+                # A stale/racing WAL must never leave a malformed snapshot.
+                try:
+                    with sqlite3.connect(f"file:{tmp_path}?mode=ro", uri=True) as check:
+                        check.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                except sqlite3.DatabaseError:
+                    logger.warning("WAL 合并结果无效，回退到主库副本")
+                    self._decrypt_main(tmp_path)
             return tmp_path
-
         except Exception:
             try:
                 os.unlink(tmp_path)
             except Exception:
                 pass
             raise
+
+    def _decrypt_main(self, tmp_path: str) -> None:
+        """解密主数据库页面（不包含 WAL）。
+
+        页面布局 (SQLCipher 4, cipher_compatibility=4):
+        - Page 1: [salt:16][encrypted:4016-16][IV:16][HMAC:64]
+        - Other:  [encrypted:4016][IV:16][HMAC:64]
+        - 解密后: [SQLite header + data][zero padding 80]
+        """
+        file_size = os.path.getsize(self._db_path)
+        total_pages = (file_size + PAGE_SIZE - 1) // PAGE_SIZE
+        with open(self._db_path, "rb") as src, open(tmp_path, "wb") as dst:
+            for page_num in range(total_pages):
+                page_data = src.read(PAGE_SIZE)
+                if len(page_data) < PAGE_SIZE:
+                    dst.write(page_data)
+                    continue
+
+                iv = page_data[
+                    PAGE_SIZE - RESERVED_SIZE:PAGE_SIZE - RESERVED_SIZE + IV_SIZE
+                ]
+
+                if page_num == 0:
+                    encrypted = page_data[SALT_SIZE:PAGE_SIZE - RESERVED_SIZE]
+                    cipher = AES.new(self._enc_key, AES.MODE_CBC, iv=iv)
+                    decrypted = cipher.decrypt(encrypted)
+                    page = (
+                        b"SQLite format 3\x00"
+                        + decrypted
+                        + b"\x00" * RESERVED_SIZE
+                    )
+                else:
+                    encrypted = page_data[:PAGE_SIZE - RESERVED_SIZE]
+                    cipher = AES.new(self._enc_key, AES.MODE_CBC, iv=iv)
+                    decrypted = cipher.decrypt(encrypted)
+                    page = decrypted + b"\x00" * RESERVED_SIZE
+
+                dst.write(page)
+
+                if page_num % 1000 == 0 and page_num > 0:
+                    logger.debug(f"解密进度: {page_num}/{total_pages} 页")
+        logger.info(f"数据库解密完成 ({total_pages} 页) -> {tmp_path}")
+
+    @staticmethod
+    def _select_wal_frames(
+        frames: list[tuple[int, int, int, int, int]],
+    ) -> tuple[list[tuple[int, int, int, int, int]], int]:
+        """Pick the newest committed WAL generation.
+
+        WeChat reuses the WAL after checkpoints, so the file can contain
+        several generations with different salts.  The generation with the
+        largest committed database size is the current one; stale frames from
+        earlier generations must never be replayed.
+        """
+        commits = [index for index, frame in enumerate(frames) if frame[1] > 0]
+        if not commits:
+            return [], 0
+        final_size = max(frames[index][1] for index in commits)
+        last_commit = max(index for index in commits if frames[index][1] == final_size)
+        salt = (frames[last_commit][2], frames[last_commit][3])
+        selected = [
+            frame for frame in frames[:last_commit + 1]
+            if (frame[2], frame[3]) == salt
+        ]
+        return selected, final_size
+
+    def _apply_wal(self, tmp_path: str) -> bool:
+        """Decrypt committed WAL frames on top of the decrypted main DB."""
+        if not self._enc_key:
+            return False
+        wal_path = self._db_path + "-wal"
+        try:
+            data = Path(wal_path).read_bytes()
+        except OSError:
+            return False
+        if len(data) < 32:
+            return False
+        try:
+            magic, _version, page_size, _ckpt, _s1, _s2, _c1, _c2 = struct.unpack(
+                ">IIIIIIII", data[:32]
+            )
+        except struct.error:
+            return False
+        if magic not in (0x377F0682, 0x377F0683) or page_size != PAGE_SIZE:
+            return False
+
+        frames: list[tuple[int, int, int, int, int]] = []
+        offset = 32
+        while offset + 24 + page_size <= len(data):
+            try:
+                page, db_size, salt1, salt2, _f1, _f2 = struct.unpack(
+                    ">IIIIII", data[offset:offset + 24]
+                )
+            except struct.error:
+                break
+            frames.append((page, db_size, salt1, salt2, offset))
+            offset += 24 + page_size
+
+        selected, final_size = self._select_wal_frames(frames)
+        if not selected or final_size <= 0:
+            return False
+        main_pages = (os.path.getsize(self._db_path) + PAGE_SIZE - 1) // PAGE_SIZE
+        if final_size < main_pages:
+            # The WAL only contains an older generation left over from before
+            # a checkpoint; replaying it would shrink/roll back the main DB.
+            logger.debug("WAL 仅含过期分代，跳过合并")
+            return False
+
+        applied = 0
+        try:
+            with open(tmp_path, "r+b") as destination:
+                for page, _db_size, _salt1, _salt2, frame_offset in selected:
+                    if page < 1 or page > final_size:
+                        continue
+                    body = data[
+                        frame_offset + 24:frame_offset + 24 + page_size
+                    ]
+                    if len(body) < page_size:
+                        continue
+                    iv = body[
+                        page_size - RESERVED_SIZE:
+                        page_size - RESERVED_SIZE + IV_SIZE
+                    ]
+                    if page == 1:
+                        encrypted = body[SALT_SIZE:page_size - RESERVED_SIZE]
+                        decrypted = AES.new(
+                            self._enc_key, AES.MODE_CBC, iv=iv
+                        ).decrypt(encrypted)
+                        page_data = (
+                            b"SQLite format 3\x00"
+                            + decrypted
+                            + b"\x00" * RESERVED_SIZE
+                        )
+                    else:
+                        encrypted = body[:page_size - RESERVED_SIZE]
+                        decrypted = AES.new(
+                            self._enc_key, AES.MODE_CBC, iv=iv
+                        ).decrypt(encrypted)
+                        page_data = decrypted + b"\x00" * RESERVED_SIZE
+                    destination.seek((page - 1) * page_size)
+                    destination.write(page_data)
+                    applied += 1
+                destination.truncate(final_size * page_size)
+        except Exception as exc:
+            logger.warning(f"合并 WAL 失败（保留主库副本）: {exc}")
+            return False
+
+        logger.info(f"WAL 合并完成: {applied} 页, 数据库大小 {final_size} 页")
+        return True
 
     @classmethod
     def find_database_files(cls, wxid: str = "") -> list[str]:

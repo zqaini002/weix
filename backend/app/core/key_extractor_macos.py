@@ -93,6 +93,32 @@ class MacOSKeyExtractor(BaseKeyExtractor):
 
     # --- 公共接口 ---
 
+    @staticmethod
+    def _wechat_version() -> str:
+        try:
+            result = subprocess.run(
+                [
+                    "defaults", "read",
+                    "/Applications/WeChat.app/Contents/Info.plist",
+                    "CFBundleShortVersionString",
+                ],
+                capture_output=True, text=True, timeout=10,
+            )
+            return result.stdout.strip()
+        except Exception:
+            return ""
+
+    @classmethod
+    def _log_capture_hint(cls) -> None:
+        version = cls._wechat_version()
+        prefix = f"微信 {version} " if version else "微信 4.1.10+ "
+        logger.warning(
+            "%s不再在进程内存中保留明文数据库密钥；请在 Web 管理页"
+            "「聊天配置 → macOS 密钥」执行一次 LLDB 捕获，"
+            "或在本机 .env 设置 WEIX_WECHAT_DB_KEY。",
+            prefix,
+        )
+
     def find_wechat_process(self) -> Optional[int]:
         """查找 WeChat.app 进程，返回 PID 或 None。"""
         logger.info("正在查找 WeChat.app 进程...")
@@ -229,7 +255,17 @@ class MacOSKeyExtractor(BaseKeyExtractor):
                 return {}
 
             if result.returncode == 2:
-                logger.warning("mach_helper: task_for_pid 失败 (需要 root)")
+                if os.geteuid() == 0:
+                    logger.warning(
+                        "微信进程读取在管理员权限下仍被系统拒绝，"
+                        "当前微信版本的进程保护阻止了数据库密钥提取"
+                    )
+                else:
+                    logger.warning(
+                        "系统拒绝读取微信进程，当前进程没有管理员权限；"
+                        "管理员权限也可能受到微信进程保护限制"
+                    )
+                self._log_capture_hint()
                 return {}
             if result.returncode != 0:
                 logger.warning(
@@ -260,16 +296,10 @@ class MacOSKeyExtractor(BaseKeyExtractor):
                 # Salt 匹配
                 if hex_salt in salt_to_db:
                     db_path = salt_to_db[hex_salt]
-                    logger.info(
-                        f"密钥 salt 匹配: {db_path} "
-                        f"(key={hex_key[:16]}...)"
-                    )
+                    logger.info(f"密钥 salt 匹配: {db_path}")
                     found_keys[db_path] = hex_key
                 else:
-                    logger.debug(
-                        f"未匹配 salt: key={hex_key[:16]}... "
-                        f"salt={hex_salt[:16]}..."
-                    )
+                    logger.debug("候选密钥未匹配到本机数据库")
 
         except subprocess.TimeoutExpired:
             logger.error("mach_helper 执行超时")
@@ -286,6 +316,7 @@ class MacOSKeyExtractor(BaseKeyExtractor):
             )
         else:
             logger.warning("未匹配到任何有效密钥")
+            self._log_capture_hint()
 
         return found_keys
 

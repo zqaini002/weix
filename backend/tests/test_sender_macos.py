@@ -239,7 +239,7 @@ class TestGroupChatFullSearch:
         assert "pyautogui.click" not in script
         assert "--window-owner" not in script
         assert "--require-exact" not in script
-        runtime_script = script.split('tell application "WeChat" to activate', 1)[1]
+        runtime_script = script.split('tell application "System Events" to tell process "WeChat" to set frontmost to true', 1)[1]
         paste_index = runtime_script.index("key code 9 using command down")
         search_return_index = runtime_script.rindex("key code 36", 0, paste_index)
         assert search_return_index < paste_index
@@ -250,7 +250,7 @@ class TestGroupChatFullSearch:
             "测试消息", "贵州铜仁市129办公室工作群",
             skip_search=False,
         )
-        runtime_script = script.split('tell application "WeChat" to activate', 1)[1]
+        runtime_script = script.split('tell application "System Events" to tell process "WeChat" to set frontmost to true', 1)[1]
         search_index = runtime_script.index('keystroke "f" using command down')
         select_index = runtime_script.rindex(
             "key code 36",
@@ -302,7 +302,7 @@ class TestGroupChatSkipSearch:
         assert await group_sender.send_text("第二条", "测试群") is True
 
         assert len(scripts) == 2
-        second_runtime = scripts[1].split('tell application "WeChat" to activate', 1)[1]
+        second_runtime = scripts[1].split('tell application "System Events" to tell process "WeChat" to set frontmost to true', 1)[1]
         search_index = second_runtime.index('keystroke "f" using command down')
         select_index = second_runtime.rindex(
             "key code 36",

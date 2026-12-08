@@ -21,21 +21,50 @@
 | 平台 | 自动构建下载 | 使用方式 |
 | --- | --- | --- |
 | Windows | [Weix-Windows.zip](https://github.com/zqaini002/weix/releases/download/nightly/Weix-Windows.zip) | 解压完整目录，以管理员权限运行 `Weix.exe`，保留 `_internal` 目录 |
-| macOS | [Weix-macOS.dmg](https://github.com/zqaini002/weix/releases/download/nightly/Weix-macOS.dmg) | 配置本机权限；微信界面自动回复仍待 Mac 实机验收 |
+| macOS · Apple Silicon | [Weix-macOS.dmg](https://github.com/zqaini002/weix/releases/download/nightly/Weix-macOS.dmg) | 适用于 M 系列芯片，首次使用见下方说明 |
 
 `master` 构建成功后自动更新 **Releases → 最新测试版**；`v*` 标签构建成功后发布版本 Release。首次构建发布完成后下载链接生效。构建包的管理页面为 **http://127.0.0.1:8000**。
 
 配置模板随程序提供，API key 和白名单由你在本机填写。发布包不包含开发者的密钥或聊天数据。GUI 自动化需要可操作的微信窗口，频率限制和校验机制不能保证账号不受平台限制。
 
+### macOS 安装与首次打开
+
+1. 当前 DMG 适用于 Apple Silicon（M 系列芯片），Intel 构建和实机仍待验证。打开 DMG 后把 `Weix.app` 拖到 `Applications`。
+2. 双击打开 Weix。测试包使用本地签名，macOS 提示无法验证开发者时，先关闭提示，再到“系统设置 → 隐私与安全性”点击“仍要打开”并确认。[Apple 首次放行说明](https://support.apple.com/zh-cn/102445)
+3. 应用自动启动后台并打开管理页面。初始账号为 `admin`，密码为 `admin123`。登录后填写自己的 AI API key，配置允许回复的会话，并为 Weix 授予辅助功能和屏幕录制权限。
+
+此版本起，Mac 配置和数据库保存在 `~/Library/Application Support/Weix/`，应用升级和移动后继续使用该目录。DMG 内附有“首次使用.txt”。后台窗口可以查看启动日志。
+
+### macOS 数据库密钥（微信 4.1.10+）
+
+微信 4.1.10 起不再在进程内存中保留 `x'<64hex key><32hex salt>'`，因此旧的内存扫描在 `task_for_pid: kr=5` 后只会得到 0 个候选密钥。这是微信进程保护的结果，不是 Weix 配置错误。
+
+Weix 现在提供 LLDB 捕获流程：
+
+1. 打开管理页“聊天配置 → macOS 数据库密钥”，点击“获取密钥”。
+2. Weix 会复制一份微信到 `~/Library/Application Support/Weix/key-capture/WeChatDebug.app`，用临时签名启动，并在 CommonCrypto 的密钥派生/加密调用点设置断点。
+3. 在随后弹出的微信副本中完成登录（同一账号），保持窗口打开；消息库和联系人库密钥都捕获后会自动停止并写入 `~/Library/Application Support/Weix/data/all_keys.json`。
+4. 捕获成功后可直接使用自动回复；不再使用时请退出调试副本，重新打开 `Applications/Weix.app`。调试副本只影响本机，不会改动 `/Applications/WeChat.app`。
+
+原理：微信仍用 SQLCipher 4；4.1.10+ 只在打开数据库时把 32 字节密钥交给 CommonCrypto。Weix 在 `CCKeyDerivationPBKDF`、`CCCryptorCreate` 处读取寄存器并在本机做页 1 HMAC 校验，再把密钥按数据库 salt 归类。整个过程不联网、不上传密钥。
+
+### macOS 已知问题
+
+- 普通权限和系统管理员授权下内存读取都可能返回 `task_for_pid: kr=5`；请使用上面的 LLDB 捕获流程，而不是反复重试内存扫描。[Issue #4：mac 获取不到密钥](https://github.com/zqaini002/weix/issues/4)
+- 已在 Apple Silicon Mac 的干净源码环境中验证后台启动、登录和配置重启后保留。微信窗口截图、视觉发送及其他 Mac 的兼容性仍待实机验证。[Issue #2：mac 有实测过了吗](https://github.com/zqaini002/weix/issues/2)
+- 2026-12-08 本机复核了 macOS 27.2.1、Apple Silicon、App Store 微信 4.1.11：LLDB 捕获成功，消息库和联系人库共 18 个数据库通过 HMAC 校验，可读取 261,364 条历史消息。未配置 AI API key 时，发送走无视觉校验的私聊脚本，本机未能回读到目标会话消息；真实自动回复请配置 API key，使用带截图/视觉校验的发送路径。
+
 ## 已验证的进展
 
-| 项目 | 当前结果（2026-10-16） |
+| 项目 | 当前结果（2026-12-08） |
 | --- | --- |
 | Windows 微信 | 4.1.15.13：本机数据库密钥恢复、数据库监听、视觉定位和发送回读已验证 |
 | 切换会话测试 | 两个私聊交替三轮，6 条消息均回读到正确会话 |
 | 后端测试 | 本机测试记录：220 项通过，4 项跳过 |
 | 自助点单 | 多组表格、分条补全、群别名与持久化防重；Windows 测试群发送及数据库回读通过，真实私聊端到端验收进行中 |
-| macOS | 同步代码与模拟测试已具备；界面流程待实机验证 |
+| macOS 密钥 | 微信 4.1.11 + 无 Xcode 工程签名环境：LLDB 捕获 18/18 个数据库密钥，HMAC 全部通过 |
+| macOS 读消息 | 解密 `message_0.db` 读取 261,364 条消息；新增 WAL 合并，未 checkpoint 的新消息也能读取 |
+| macOS 发送 | 已修复 AppleScript 前台切换；带视觉校验的发送仍需配置 AI API key 后实机验收 |
 
 ## 私聊自助点单
 

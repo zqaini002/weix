@@ -1,6 +1,21 @@
 <template>
   <div>
     <h2>聊天配置</h2>
+    <el-card v-if="isMac" style="margin-bottom: 16px">
+      <template #header>macOS 数据库密钥（微信 4.1.10+）</template>
+      <p style="margin-top: 0; color: #606266">
+        微信 4.1.10 起不再在进程内存中保留明文数据库密钥。点击“获取密钥”会复制一份微信用于调试，
+        请在随后弹出的微信副本中完成登录并保持窗口打开；捕获成功后密钥只保存在本机。
+      </p>
+      <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 8px">
+        <el-button type="primary" :loading="capture.running" @click="startCapture">获取密钥</el-button>
+        <el-button v-if="capture.running" @click="stopCapture">停止</el-button>
+        <el-tag v-if="capture.saved_keys" type="success">已保存 {{ capture.saved_keys }} 个库密钥</el-tag>
+        <el-tag v-if="capture.running" type="warning">正在等待登录/捕获</el-tag>
+      </div>
+      <el-alert v-if="capture.error" type="error" :closable="false" :title="capture.error" style="margin-bottom: 8px" />
+      <pre v-if="capture.log.length" style="max-height: 180px; overflow: auto; background: #f5f7fa; padding: 8px; border-radius: 4px; font-size: 12px">{{ capture.log.join('\n') }}</pre>
+    </el-card>
     <el-card>
       <el-form :model="form" label-width="140px">
         <el-form-item label="启用机器人">
@@ -112,8 +127,11 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref, computed, onMounted } from 'vue'
-import { getChatConfig, updateChatConfig, getContacts, searchChatrooms, searchContactsApi } from '../api'
+import { reactive, ref, computed, onMounted, onBeforeUnmount } from 'vue'
+import {
+  getChatConfig, updateChatConfig, getContacts, searchChatrooms, searchContactsApi,
+  getPlatformStatus, startKeyCapture, getKeyCaptureStatus, stopKeyCapture,
+} from '../api'
 import { ElMessage } from 'element-plus'
 
 const orderDefaults = {"enabled": false, "trigger_keywords": ["在吗", "在吗？", "在吗?", "点单", "下单"], "template": "如需点单 请自助填写\n发送群聊：\n发送内容：\n发送群聊：\n发送内容：\n（特殊要求备注在发送内容里）\n我是主人的小助手 其他信息辛苦等待主人在线后回复哟。", "max_targets": 5, "group_aliases": {}}
@@ -141,6 +159,67 @@ const selectedRoom = ref('')
 const selectedUser = ref('')
 const manualUser = ref('')
 const saving = ref(false)
+
+const isMac = ref(false)
+const capture = reactive({
+  running: false,
+  log: [] as string[],
+  keys: 0,
+  saved_keys: 0,
+  error: '',
+})
+let captureTimer: ReturnType<typeof setInterval> | null = null
+
+function applyCapture(data: any) {
+  capture.running = Boolean(data?.running)
+  capture.log = Array.isArray(data?.log) ? data.log : []
+  capture.keys = Number(data?.keys || 0)
+  capture.saved_keys = Number(data?.saved_keys || 0)
+  capture.error = data?.error || ''
+  if (!capture.running) stopCapturePolling()
+}
+
+async function refreshCapture() {
+  try {
+    const res = await getKeyCaptureStatus()
+    applyCapture(res.data)
+    if (capture.running) startCapturePolling()
+  } catch {
+    // 捕获状态接口不可用时不影响聊天配置本身。
+  }
+}
+
+function startCapturePolling() {
+  if (captureTimer) return
+  captureTimer = setInterval(refreshCapture, 2000)
+}
+
+function stopCapturePolling() {
+  if (captureTimer) {
+    clearInterval(captureTimer)
+    captureTimer = null
+  }
+}
+
+async function startCapture() {
+  try {
+    const res = await startKeyCapture()
+    applyCapture(res.data)
+    startCapturePolling()
+    ElMessage.success('已开始捕获；请在弹出的微信副本中完成登录')
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.detail || '启动密钥捕获失败')
+  }
+}
+
+async function stopCapture() {
+  try {
+    await stopKeyCapture()
+    ElMessage.info('正在停止捕获并保存已获取的密钥')
+  } catch {
+    ElMessage.error('停止密钥捕获失败')
+  }
+}
 
 function roomName(id: string) {
   const found = allChatrooms.value.find((r: any) => r.room_id === id)
@@ -234,6 +313,14 @@ function removeUser(user: string) {
 
 onMounted(async () => {
   try {
+    const res = await getPlatformStatus()
+    isMac.value = res.data?.platform === 'darwin'
+    if (isMac.value) await refreshCapture()
+  } catch {
+    // 平台状态失败时仅隐藏密钥卡片。
+  }
+
+  try {
     const res = await getChatConfig()
     if (res.data) {
       Object.assign(form, res.data)
@@ -255,6 +342,8 @@ onMounted(async () => {
     ElMessage.error('加载联系人列表失败，请确认后端服务已启动')
   }
 })
+
+onBeforeUnmount(stopCapturePolling)
 
 async function saveConfig() {
   const aliases: Record<string, string> = {}
